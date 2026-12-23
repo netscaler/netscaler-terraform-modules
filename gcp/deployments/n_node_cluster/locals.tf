@@ -97,6 +97,12 @@ locals {
 
   clip = var.clip != "" ? var.clip : cidrhost(var.management_subnet_cidr_block, var.clip_host_offset)
 
+  # One extra management-subnet address per node: reserved static internal IP,
+  # nic0 alias IP, and spotted SNIP on the ADC. See network.tf and snips.tf.
+  management_snip_ips = [
+    for i in local.node_ids : cidrhost(var.management_subnet_cidr_block, var.management_snip_host_offset + i)
+  ]
+
   cluster_api_endpoint = var.cluster_endpoint != "" ? var.cluster_endpoint : "http://${local.clip}"
 
   # Per-node NITRO endpoints for the password reset. Normally the private
@@ -109,7 +115,7 @@ locals {
   # CLIP, which is private-only and has no external counterpart. Peering, or
   # running Terraform inside the management VPC, is the only complete answer.
   node_endpoints = length(var.node_endpoints) > 0 ? var.node_endpoints : [
-    for ip in local.nsips : "http://${ip}"
+    for ip in local.client_ips : "http://${ip}"
   ]
 
   # One entry per provider alias in providers.tf -- always max_nodes of them,
@@ -126,8 +132,13 @@ locals {
   ]
 
   # Dotted-quad masks for the ADC. GCP talks CIDR, NITRO wants a netmask.
-  client_netmask = cidrnetmask(var.client_subnet_cidr_block)
-  server_netmask = cidrnetmask(var.server_subnet_cidr_block)
+  client_netmask     = cidrnetmask(var.client_subnet_cidr_block)
+  server_netmask     = cidrnetmask(var.server_subnet_cidr_block)
+  management_netmask = cidrnetmask(var.management_subnet_cidr_block)
+
+  # Default gateway for the NSIP once it is on the management subnet. GCP's
+  # subnet gateway is always the first host address.
+  management_gateway = var.management_gateway != "" ? var.management_gateway : cidrhost(var.management_subnet_cidr_block, 1)
 
   # Lowest priority wins the CCO election, so node 0 leads. The base used to be
   # hardcoded at 29, which worked for exactly three nodes and would have put

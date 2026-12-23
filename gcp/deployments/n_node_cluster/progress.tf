@@ -48,7 +48,7 @@ resource "terraform_data" "progress_boot" {
 
   provisioner "local-exec" {
     interpreter = ["/bin/sh", "-c"]
-    command     = "printf '\\n==  [%s]  2/6  BOOT WAIT COMPLETE  --  NSIPs ${join(", ", local.nsips)}\\n      next: resetting nsroot from the GCP instance id on each node\\n\\n' \"$(date -u +%H:%M:%SZ)\""
+    command     = "printf '\\n==  [%s]  2/6  BOOT WAIT COMPLETE  --  boot-time NSIPs (client) ${join(", ", local.client_ips)}\\n      next: resetting nsroot from the GCP instance id on each node\\n\\n' \"$(date -u +%H:%M:%SZ)\""
   }
 }
 
@@ -64,7 +64,7 @@ resource "terraform_data" "progress_passwords" {
 
   provisioner "local-exec" {
     interpreter = ["/bin/sh", "-c"]
-    command     = "printf '\\n==  [%s]  3/6  PASSWORDS RESET  --  ${local.node_count} node(s)\\n      next: forming the cluster. This is the long one -- node 0 bootstraps as\\n      CCO, then each node joins and REBOOTS. Expect 10-15 min of silence.\\n\\n' \"$(date -u +%H:%M:%SZ)\""
+    command     = "printf '\\n==  [%s]  3/6  PASSWORDS RESET  --  ${local.node_count} node(s)\\n      next: moving each NSIP to the management subnet on NSVLAN ${var.nsvlan_id}\\n      (${var.nsvlan_interface}), then save and reboot. See nsip_migration_logs/.\\n\\n' \"$(date -u +%H:%M:%SZ)\""
   }
 }
 
@@ -86,6 +86,7 @@ resource "terraform_data" "progress_snips" {
   depends_on = [
     citrixadc_nsip.server_snip,
     citrixadc_nsip.client_snip,
+    citrixadc_nsip.management_snip,
   ]
 
   provisioner "local-exec" {
@@ -102,5 +103,16 @@ resource "terraform_data" "progress_saved" {
   provisioner "local-exec" {
     interpreter = ["/bin/sh", "-c"]
     command     = "printf '\\n==  [%s]  6/6  CONFIG SAVED  --  deployment complete\\n      verify: terraform output verify_cluster\\n\\n' \"$(date -u +%H:%M:%SZ)\""
+  }
+}
+
+resource "terraform_data" "progress_nsip_migrated" {
+  count            = local.progress
+  depends_on       = [terraform_data.nsip_migration]
+  triggers_replace = timestamp()
+
+  provisioner "local-exec" {
+    interpreter = ["/bin/sh", "-c"]
+    command     = "printf '\\n==  [%s]  3b/6  NSIPs MOVED  --  ${join(", ", local.nsips)} on NSVLAN ${var.nsvlan_id}\\n      next: forming the cluster. This is the long one -- node 0 bootstraps as\\n      CCO, then each node joins and REBOOTS. Expect 10-15 min of silence.\\n\\n' \"$(date -u +%H:%M:%SZ)\""
   }
 }

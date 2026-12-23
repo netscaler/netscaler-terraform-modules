@@ -113,12 +113,19 @@ clip  = ""
 
 create_clip_alias = true
 
+# One extra management-subnet IP per node: reserved static internal IP, nic0
+# alias IP, and spotted SNIP on the ADC. Node i gets offset + i, so with
+# 172.20.1.0/24 and 2 nodes: 172.20.1.21 and 172.20.1.22.
+configure_management_snips  = true
+management_snip_host_offset = 21
+
 # ---------- External addresses ----------
 # Management stays private: a public NSIP exposes NITRO and SSH to the whole
 # internet behind nothing but adc_admin_password. Reach the nodes over the
 # peering instead.
 assign_management_external_ip = false
-assign_client_external_ip     = true
+# nic0 (client) has NO external IP: it carries the boot-time NSIP until
+# nsip_migration.tf moves it. Front the nodes with a GCP load balancer instead.
 
 # ---------- Cluster ----------
 
@@ -164,9 +171,19 @@ cluster_tunnel_mode = "UDP"
 #
 # Heartbeats and UDP steering on 0/1 need the management subnet open to itself,
 # which the management-backplane firewall rule in network.tf provides.
-management_interface = "0/1"
-backplane_interface  = "0/1"
-hello_interval       = 200
+# UPDATED: NIC order is now client (0/1), management (1/1), server (1/2), and
+# the NSIP moves to 1/1 on NSVLAN 10 before the cluster forms -- so the
+# backplane is 1/1. The note above describes the old management-first layout.
+management_interface = "1/1"
+backplane_interface  = "1/1"
+
+# NSIP migration: set ns config -IPAddress <mgmt ip> -netmask <mgmt mask>
+#                 -nsvlan 10 -ifnum 1/1 -tagged NO, then save + reboot.
+nsvlan_id              = 10
+nsvlan_interface       = "1/1"
+nsvlan_tagged          = "NO"
+nsip_migration_timeout = 900
+hello_interval         = 200
 
 # ---------- SNIPs ----------
 # Data plane only. None of these are needed to form the cluster -- that is what
