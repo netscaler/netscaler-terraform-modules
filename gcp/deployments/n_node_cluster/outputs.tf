@@ -1,10 +1,10 @@
 output "cluster_topology" {
   description = "What this deployment builds, per node. Check it against 'show cluster node' on the CLIP after the apply."
   value = {
-    node_count   = local.node_count
-    max_nodes    = local.max_nodes
-    cco          = "node 0 (${local.nsips[0]}), lowest priority wins the election"
-    tunnel_mode  = var.cluster_tunnel_mode
+    node_count  = local.node_count
+    max_nodes   = local.max_nodes
+    cco         = "node 0 (${local.nsips[0]}), lowest priority wins the election"
+    tunnel_mode = var.cluster_tunnel_mode
     nodes = {
       for n in local.cluster_nodes : n.nodeid => {
         nsip      = n.ip
@@ -12,6 +12,7 @@ output "cluster_topology" {
         backplane = n.backplane
         client_ip = local.client_ips[n.nodeid]
         server_ip = local.server_ips[n.nodeid]
+        mgmt_snip = var.configure_management_snips ? local.management_snip_ips[n.nodeid] : null
       }
     }
   }
@@ -28,13 +29,13 @@ output "cluster_endpoint" {
 }
 
 output "private_nsips" {
-  description = "Per-node NSIP (management NIC), in node_id order"
-  value       = google_compute_instance.adc[*].network_interface[0].network_ip
+  description = "Per-node NSIP (management NIC, nic1, ADC 1/1 on NSVLAN), in node_id order"
+  value       = google_compute_instance.adc[*].network_interface[1].network_ip
 }
 
 output "private_vips" {
   description = "Per-node client NIC address, in node_id order"
-  value       = google_compute_instance.adc[*].network_interface[1].network_ip
+  value       = google_compute_instance.adc[*].network_interface[0].network_ip
 }
 
 output "private_snips" {
@@ -57,17 +58,12 @@ output "networks" {
   }
 }
 
-output "public_vips" {
-  description = "Per-node external client address, in node_id order. Empty when assign_client_external_ip is false."
-  value       = google_compute_address.client_external_address[*].address
-}
-
 output "interfaces" {
   description = "ADC interface map. Fixed by NIC order in adc_instances.tf, not configurable on GCP."
   value = {
-    management = var.backplane_interface == var.management_interface ? "${var.management_interface} (also backplane)" : var.management_interface
-    client     = var.backplane_interface == "1/1" ? "1/1 (also backplane)" : "1/1"
-    server     = var.backplane_interface == "1/2" ? "1/2 (also backplane)" : "1/2"
+    client     = var.backplane_interface == "0/1" ? "0/1 (nic0, also backplane)" : "0/1 (nic0)"
+    management = var.backplane_interface == "1/1" ? "1/1 (nic1, NSVLAN ${var.nsvlan_id}, also backplane)" : "1/1 (nic1, NSVLAN ${var.nsvlan_id})"
+    server     = var.backplane_interface == "1/2" ? "1/2 (nic2, also backplane)" : "1/2 (nic2)"
     backplane  = [for n in local.cluster_nodes : n.backplane]
   }
 }
@@ -106,8 +102,19 @@ output "spotted_snips" {
       for n in local.cluster_nodes : n.nodeid => "${n.snip_address}/${n.snip_netmask} (ownernode ${n.nodeid}, interface 1/2)"
     } : {}
     client = var.configure_client_snips ? {
-      for i in local.node_ids : i => "${local.client_ips[i]}/${local.client_netmask} (ownernode ${i}, interface 1/1)"
+      for i in local.node_ids : i => "${local.client_ips[i]}/${local.client_netmask} (ownernode ${i}, interface 0/1)"
     } : {}
+    management = var.configure_management_snips ? {
+      for i in local.node_ids : i => "${local.management_snip_ips[i]}/${local.management_netmask} (ownernode ${i}, interface 1/1, nic1 alias IP)"
+    } : {}
+  }
+}
+
+output "reserved_internal_addresses" {
+  description = "Static internal addresses reserved in the management subnet and attached as nic0 alias IPs"
+  value = {
+    clip            = one(google_compute_address.clip[*].address)
+    management_snip = google_compute_address.management_snip[*].address
   }
 }
 
@@ -118,7 +125,7 @@ output "verify_cluster" {
     "  show cluster instance ${var.cluster_id}",
     "  show cluster node",
     "  show ns ip",
-    "Expect: 3 nodes, one ACTIVE(Configuration Coordinator), all health UP,",
+    "Expect: ${local.node_count} nodes, one ACTIVE(Configuration Coordinator), all health UP,",
     "and no 'There are no spotted SNIPs configured' or 'Heartbeats are not seen on backplane' warning.",
   ]
 }
@@ -130,4 +137,11 @@ output "ssh_commands" {
     ] : [
     for i in local.node_ids : "ssh nsroot@${local.nsips[i]}  # from inside the VPC"
   ]
+}
+
+output "nsip_migration" {
+  description = "Boot-time NSIP (client, nic0) -> final NSIP (management, nic1) per node"
+  value = {
+    for i in local.node_ids : i => "${local.client_ips[i]} -> ${local.nsips[i]}/${local.management_netmask}, NSVLAN ${var.nsvlan_id} on ${var.nsvlan_interface} (tagged ${var.nsvlan_tagged}), default route via ${local.management_gateway}"
+  }
 }

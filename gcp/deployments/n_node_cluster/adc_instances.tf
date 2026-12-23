@@ -33,16 +33,29 @@ resource "google_compute_instance" "adc" {
   # NIC order is significant and must not be rearranged. GCP attaches these in
   # declaration order, and the VPX maps them to its own interfaces positionally:
   #
-  #   nic0 -> ADC 0/1  management (NSIP)   <- var.management_interface
-  #   nic1 -> ADC 1/1  client     (VIP)
-  #   nic2 -> ADC 1/2  server     (SNIP + cluster backplane)
+  #   nic0 -> ADC 0/1  client      first NIC: GCP ALB / instance groups use nic0
+  #   nic1 -> ADC 1/1  management  final NSIP (NSVLAN), CLIP, mgmt SNIP
+  #   nic2 -> ADC 1/2  server
   #
-  # There is no way to tell a VPX on GCP to use a different NIC for management;
-  # the first one always wins. var.backplane_interface indexes into this same
-  # scheme, which is why "1/2" means the server NIC.
+  # A VPX takes its boot-time NSIP from nic0, so every node first comes up on
+  # its CLIENT address. nsip_migration.tf then moves the NSIP to the nic1
+  # management address (NSVLAN on 1/1), saves and reboots, before the cluster
+  # forms. nic0 deliberately has NO external IP: until the migration the
+  # node's management plane listens on it.
   # ---------------------------------------------------------------------------
 
-  # nic0 -> 0/1 management, NSIP pinned so provider endpoints resolve at plan time
+  # nic0 -> 0/1 client. Boot-time NSIP; client SNIP once the cluster forms.
+  network_interface {
+    subnetwork = local.client_subnet_self_link
+    network_ip = local.client_ips[count.index]
+  }
+
+  # nic1 -> 1/1 management. Final NSIP, plus /32 alias IPs taken from the
+  # reserved static internal addresses in network.tf:
+  #   - the CLIP, on node 0 (the initial CCO); the ADC moves it on failover
+  #   - this node's own management SNIP, on every node
+  # Alias drift is ignored in lifecycle below, so once the ADC has moved the
+  # CLIP Terraform does not move it back.
   network_interface {
     subnetwork = local.management_subnet_self_link
     network_ip = local.nsips[count.index]
@@ -54,31 +67,18 @@ resource "google_compute_instance" "adc" {
       }
     }
 
-    # The CLIP is a floating address the cluster owns, but GCP only delivers to
-    # addresses it has been told about. Publishing it as an alias range on the
-    # CCO's management NIC makes it reachable from the rest of the VPC.
     dynamic "alias_ip_range" {
-      for_each = var.create_clip_alias && count.index == 0 ? [1] : []
+      for_each = concat(
+        var.create_clip_alias && count.index == 0 ? [google_compute_address.clip[0].address] : [],
+        var.configure_management_snips ? [google_compute_address.management_snip[count.index].address] : [],
+      )
       content {
-        ip_cidr_range = "${local.clip}/32"
+        ip_cidr_range = "${alias_ip_range.value}/32"
       }
     }
   }
 
-  # nic1 -> 1/1 client, VIP
-  network_interface {
-    subnetwork = local.client_subnet_self_link
-    network_ip = local.client_ips[count.index]
-
-    dynamic "access_config" {
-      for_each = var.assign_client_external_ip ? [1] : []
-      content {
-        nat_ip = google_compute_address.client_external_address[count.index].address
-      }
-    }
-  }
-
-  # nic2 -> 1/2 server, SNIP and cluster backplane
+  # nic2 -> 1/2 server. Server SNIP once the cluster forms.
   network_interface {
     subnetwork = local.server_subnet_self_link
     network_ip = local.server_ips[count.index]
@@ -108,6 +108,17 @@ resource "google_compute_instance" "adc" {
   # declared CIDRs to drift from reality, so check them here instead of finding
   # out via an opaque "IP not in range" error from the GCP API.
   lifecycle {
+    # The ADC moves the CLIP alias between nodes on CCO failover. Without this,
+    # the next plan would see that as drift and put the CLIP back on node 0,
+    # which may no longer be the CCO. Trade-off: alias changes on an EXISTING
+    # node are not applied -- use terraform apply -replace on that node.
+    ignore_changes = [network_interface[1].alias_ip_range]
+
+    precondition {
+      condition     = !var.configure_management_snips || length(setintersection(toset(local.management_snip_ips), toset(concat(local.nsips, [local.clip])))) == 0
+      error_message = "A management SNIP collides with an NSIP or the CLIP. Management SNIPs run ${local.management_snip_ips[0]} to ${local.management_snip_ips[var.node_count - 1]} (management_snip_host_offset ${var.management_snip_host_offset}); NSIPs run ${local.nsips[0]} to ${local.nsips[var.node_count - 1]}; CLIP is ${local.clip}. Move management_snip_host_offset."
+    }
+
     precondition {
       condition     = local.management_cidr == var.management_subnet_cidr_block
       error_message = "management_subnet_cidr_block is ${var.management_subnet_cidr_block} but subnet '${local.management_network_name}' is actually ${local.management_cidr}. Set the variable to match."
@@ -164,7 +175,7 @@ resource "google_compute_instance" "adc" {
 
     precondition {
       condition     = contains(["0/1", "1/1", "1/2"], var.backplane_interface)
-      error_message = "backplane_interface is ${var.backplane_interface}, which is not an interface on a 3-NIC GCP VPX. Valid values are 0/1 (management, the only NIC with an address), 1/1 (client) and 1/2 (server)."
+      error_message = "backplane_interface is ${var.backplane_interface}, which is not an interface on a 3-NIC GCP VPX. Valid values are 0/1 (client), 1/1 (management, NSVLAN -- the only interface with an address when the cluster forms) and 1/2 (server)."
     }
   }
 }
@@ -204,6 +215,9 @@ resource "terraform_data" "nitro_probe" {
     google_compute_instance.adc,
     google_compute_network_peering.mgmt_to_peer,
     google_compute_network_peering.peer_to_mgmt,
+    google_compute_network_peering.client_to_peer,
+    google_compute_network_peering.peer_to_client,
+    google_compute_firewall.client_management_firewall,
   ]
 
   # Same keying as time_sleep below: a new instance means a new probe.
@@ -214,7 +228,7 @@ resource "terraform_data" "nitro_probe" {
     command     = <<-EOT
       set -u
       # ip=instance_id per node: the instance id is the boot-time password.
-      pairs="${join(" ", [for i, ip in local.nsips : "${ip}=${google_compute_instance.adc[i].instance_id}"])}"
+      pairs="${join(" ", [for i, ip in local.client_ips : "${ip}=${google_compute_instance.adc[i].instance_id}"])}"
       user="${var.adc_admin_username}"
       cap=${var.adc_boot_probe_timeout}
 
@@ -284,6 +298,9 @@ resource "time_sleep" "adc_boot" {
     google_compute_firewall.management_backplane_firewall,
     google_compute_firewall.server_firewall,
     google_compute_firewall.cluster_backplane_firewall,
+    google_compute_firewall.client_management_firewall,
+    google_compute_network_peering.client_to_peer,
+    google_compute_network_peering.peer_to_client,
     terraform_data.nitro_probe,
   ]
 

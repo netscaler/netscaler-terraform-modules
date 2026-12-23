@@ -36,6 +36,7 @@ resource "terraform_data" "cluster_watch" {
   # the watcher after the thing it is supposed to be watching.
   depends_on = [
     terraform_data.password_reset,
+    terraform_data.nsip_migration,
     time_sleep.adc_boot,
   ]
 

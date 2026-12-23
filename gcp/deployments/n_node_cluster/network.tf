@@ -271,9 +271,61 @@ resource "google_compute_address" "management_external_address" {
   region       = var.region
 }
 
-resource "google_compute_address" "client_external_address" {
-  count        = var.assign_client_external_ip ? local.node_count : 0
-  name         = "${var.prefix}-client-external-address-${count.index}"
-  address_type = "EXTERNAL"
+# =============================================================================
+# Reserved static internal addresses in the management subnet
+#
+# The CLIP and each node's management SNIP are reserved so GCP never hands them
+# to anything else, and so they can be attached as alias IPs on nic0 (see
+# adc_instances.tf). The ADC moves the CLIP alias to the new CCO on failover.
+# Instances depend on these through the alias blocks, so destroy deletes the
+# instances first and the reservations after.
+# =============================================================================
+
+resource "google_compute_address" "clip" {
+  count        = var.create_clip_alias ? 1 : 0
+  name         = "${var.prefix}-clip"
+  address_type = "INTERNAL"
+  purpose      = "GCE_ENDPOINT"
   region       = var.region
+  subnetwork   = local.management_subnet_self_link
+  address      = local.clip
+}
+
+resource "google_compute_address" "management_snip" {
+  count        = var.configure_management_snips ? local.node_count : 0
+  name         = "${var.prefix}-mgmt-snip-${count.index}"
+  address_type = "INTERNAL"
+  purpose      = "GCE_ENDPOINT"
+  region       = var.region
+  subnetwork   = local.management_subnet_self_link
+  address      = local.management_snip_ips[count.index]
+}
+
+# =============================================================================
+# Boot-time management access on the client network
+#
+# nic0 is the client NIC, and a VPX takes its boot-time NSIP from nic0, so the
+# password reset and the NSIP migration (nsip_migration.tf) talk NITRO to each
+# node's CLIENT address. Scoped to the Terraform host's subnet only; nic0 has
+# no external IP. Harmless after the migration, when nothing listens for
+# management on the client address any more.
+# =============================================================================
+
+resource "google_compute_firewall" "client_management_firewall" {
+  count     = var.create_firewall_rules ? 1 : 0
+  name      = "${var.prefix}-client-management-firewall"
+  network   = local.client_network_name
+  priority  = 900
+  direction = "INGRESS"
+
+  allow {
+    protocol = "icmp"
+  }
+
+  allow {
+    protocol = "tcp"
+    ports    = ["22", "80", "443"]
+  }
+
+  source_ranges = [var.controlling_subnet]
 }

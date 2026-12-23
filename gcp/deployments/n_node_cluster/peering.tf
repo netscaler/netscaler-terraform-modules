@@ -48,3 +48,26 @@ resource "google_compute_network_peering" "peer_to_mgmt" {
 
   depends_on = [google_compute_network_peering.mgmt_to_peer]
 }
+
+# The client network needs a route too: nic0 is the client NIC, so every node
+# boots with its NSIP on the client subnet and Terraform must reach it there for
+# the password reset and the NSIP migration. Chained after the management pair
+# because GCP rejects concurrent peering operations on the same network, and
+# both pairs modify peer_network.
+resource "google_compute_network_peering" "client_to_peer" {
+  count        = local.create_peering
+  name         = "${var.prefix}-client-to-peer"
+  network      = one(google_compute_network.client_network[*].self_link)
+  peer_network = data.google_compute_network.peer[0].self_link
+
+  depends_on = [google_compute_network_peering.peer_to_mgmt]
+}
+
+resource "google_compute_network_peering" "peer_to_client" {
+  count        = local.create_peering
+  name         = "peer-to-${var.prefix}-client"
+  network      = data.google_compute_network.peer[0].self_link
+  peer_network = one(google_compute_network.client_network[*].self_link)
+
+  depends_on = [google_compute_network_peering.client_to_peer]
+}

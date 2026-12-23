@@ -181,12 +181,6 @@ variable "assign_management_external_ip" {
   default     = false
 }
 
-variable "assign_client_external_ip" {
-  description = "Give every node its own external IP on the client NIC. A cluster VIP is striped across all nodes, so there is no single external address; front the nodes with a GCP load balancer if you need one entry point."
-  type        = bool
-  default     = true
-}
-
 # =============================================================================
 # Addressing
 #
@@ -207,7 +201,7 @@ variable "nsips" {
 }
 
 variable "node_endpoints" {
-  description = "Override the NITRO endpoints used for the per-node password reset, one per node in node_id order, e.g. [\"http://1.2.3.4\", ...]. Defaults to http://<nsip>. Values must be literals known at plan time — a provider endpoint cannot be computed. This does not help the cluster resource, which talks to the private-only CLIP. The length is checked against node_count by a precondition in adc_instances.tf."
+  description = "Override the NITRO endpoints used for the per-node password reset, one per node in node_id order, e.g. [\"http://1.2.3.4\", ...]. Defaults to http://<client IP>: nic0 is the client NIC, so that is the boot-time NSIP. Values must be literals known at plan time — a provider endpoint cannot be computed. This does not help the cluster resource, which talks to the private-only CLIP. The length is checked against node_count by a precondition in adc_instances.tf."
   type        = list(string)
   default     = []
 
@@ -242,9 +236,21 @@ variable "data_host_offset" {
 }
 
 variable "create_clip_alias" {
-  description = "Attach the CLIP to the CCO node's management NIC as a GCP alias IP range. GCP only delivers traffic to addresses it knows about, so without this the CLIP is unreachable from elsewhere in the VPC. See the caveat in the report: the alias is pinned to node 0 and does not follow a CCO failover."
+  description = "Reserve the CLIP as a static internal address in the management subnet and attach it to node 0's management NIC as a GCP alias IP. On CCO failover the ADC moves the alias to the new CCO through the GCP API (it uses the management SNIPs below for that), and the instances ignore alias drift so Terraform does not move it back."
   type        = bool
   default     = true
+}
+
+variable "configure_management_snips" {
+  description = "Give every node one extra address in the management subnet: reserved as a static internal IP, attached to that node's nic0 as an alias IP, and configured on the CLIP as a spotted SNIP (ownernode = node id). Required for the CLIP to follow a CCO failover on GCP."
+  type        = bool
+  default     = true
+}
+
+variable "management_snip_host_offset" {
+  description = "Host index of node 0's management SNIP within management_subnet_cidr_block. Node i takes offset + i. Must not overlap the NSIPs or the CLIP; a precondition checks it."
+  type        = number
+  default     = 21
 }
 
 # =============================================================================
@@ -282,17 +288,21 @@ variable "cluster_tunnel_mode" {
 }
 
 variable "management_interface" {
-  description = "The ADC interface carrying the NSIP. On GCP the first attached NIC is always the management interface and is presented inside the ADC as 0/1, so this is descriptive rather than something you can move — the NIC order in adc_instances.tf is what actually decides it. It is also, by default, the cluster backplane: it is the only interface the ADC gives an address to on its own."
+  description = "The ADC interface carrying the final NSIP. With the client-first NIC order the management NIC is nic1, presented inside the ADC as 1/1; the NSIP is moved there on NSVLAN by nsip_migration.tf. Descriptive only -- the NIC order in adc_instances.tf and nsvlan_interface decide it."
   type        = string
-  default     = "0/1"
+  default     = "1/1"
 }
 
 variable "backplane_interface" {
   description = <<-EOT
-    Interface used as the cluster backplane, without the node-id prefix. On a
-    3-NIC VPX 0/1 is management, 1/1 is the client NIC and 1/2 is the server
-    NIC. The node id is prepended per node, so "0/1" yields 0/0/1, 1/0/1,
-    2/0/1.
+    Interface used as the cluster backplane, without the node-id prefix. With
+    the client-first NIC order 0/1 is the client NIC, 1/1 is management (the
+    NSIP, on NSVLAN, after nsip_migration.tf) and 1/2 is the server NIC. The
+    node id is prepended per node, so "1/1" yields 0/1/1, 1/1/1, 2/1/1.
+
+    Use 1/1: it is the only interface with an address when the cluster forms.
+    The history below is from the old management-first layout, where that
+    interface was 0/1.
 
     Leave this at 0/1, the management interface. On-prem the backplane belongs
     on a dedicated NIC, and the cluster_3node reference accordingly uses 1/1 --
@@ -587,4 +597,54 @@ variable "cluster_watch_timeout" {
   description = "Seconds the watcher keeps polling before giving up. Only used when cluster_watch_logs is true. Defaults to 2400 (40 min), comfortably past the cluster resource's own 30m budget, so the watcher never goes quiet while the thing it is watching is still running. Giving up is cosmetic; it does not stop or fail the apply."
   type        = number
   default     = 2400
+}
+
+# =============================================================================
+# NSIP migration (nsip_migration.tf)
+#
+# Each node boots with its NSIP on nic0, the client NIC. Before the cluster
+# forms it is moved to the node's management-subnet address on NSVLAN:
+#   set ns config -IPAddress <mgmt ip> -netmask <mgmt mask>
+#                 -nsvlan <nsvlan_id> -ifnum <nsvlan_interface> -tagged <nsvlan_tagged>
+# then saved and rebooted.
+# =============================================================================
+
+variable "nsvlan_id" {
+  description = "NSVLAN id carrying the NSIP on the management interface."
+  type        = number
+  default     = 10
+
+  validation {
+    condition     = var.nsvlan_id >= 2 && var.nsvlan_id <= 4094
+    error_message = "nsvlan_id must be between 2 and 4094."
+  }
+}
+
+variable "nsvlan_interface" {
+  description = "ADC interface bound to the NSVLAN. 1/1 is nic1, the management NIC, in the client-first NIC order."
+  type        = string
+  default     = "1/1"
+}
+
+variable "nsvlan_tagged" {
+  description = "Whether the NSVLAN interface is tagged. GCP NICs carry untagged traffic, so NO."
+  type        = string
+  default     = "NO"
+
+  validation {
+    condition     = contains(["YES", "NO"], var.nsvlan_tagged)
+    error_message = "nsvlan_tagged must be YES or NO."
+  }
+}
+
+variable "management_gateway" {
+  description = "Default gateway added on each node after the NSIP moves to the management subnet (add route 0.0.0.0 0.0.0.0 <gw>). Empty = first host of management_subnet_cidr_block, which is GCP's subnet gateway."
+  type        = string
+  default     = ""
+}
+
+variable "nsip_migration_timeout" {
+  description = "Seconds to wait, per node, for the boot-time NSIP to accept a login and again for the node to answer on its management IP after the reboot."
+  type        = number
+  default     = 900
 }

@@ -37,6 +37,21 @@ resource "citrixadc_nsip" "server_snip" {
   depends_on = [citrixadc_cluster.this]
 }
 
+# Management subnet, one per node. Same address as that node's nic0 alias IP
+# (network.tf / adc_instances.tf). Lets each node reach the GCP API from its
+# management interface so the CLIP alias can follow a CCO failover.
+resource "citrixadc_nsip" "management_snip" {
+  count = var.configure_management_snips ? local.node_count : 0
+
+  ipaddress = local.management_snip_ips[count.index]
+  netmask   = local.management_netmask
+  type      = "SNIP"
+  ownernode = count.index
+  icmp      = "ENABLED"
+
+  depends_on = [citrixadc_cluster.this]
+}
+
 resource "citrixadc_nsip" "client_snip" {
   count = var.configure_client_snips ? local.node_count : 0
 
@@ -83,6 +98,7 @@ resource "citrixadc_nsconfig_save" "cluster" {
     local.nsips,
     local.server_ips,
     var.configure_client_snips ? local.client_ips : [],
+    var.configure_management_snips ? local.management_snip_ips : [],
   )))
 
   # Another node in the cluster may be mid-save when this runs -- the join of
@@ -97,5 +113,6 @@ resource "citrixadc_nsconfig_save" "cluster" {
     citrixadc_cluster.this,
     citrixadc_nsip.server_snip,
     citrixadc_nsip.client_snip,
+    citrixadc_nsip.management_snip,
   ]
 }

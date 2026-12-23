@@ -118,6 +118,7 @@ resource "citrixadc_cluster" "this" {
   # out against a node still holding its GCP instance id as its password.
   depends_on = [
     terraform_data.password_reset,
+    terraform_data.nsip_migration,
     time_sleep.adc_boot,
   ]
 }
